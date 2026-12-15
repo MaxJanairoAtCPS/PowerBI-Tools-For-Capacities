@@ -192,6 +192,13 @@
 
 		var layoutType = reportParameters.layoutType;
 		layoutType = (layoutType == undefined ? "Master" : layoutType);
+
+        var drillthroughTargetPages = reportParameters.drillthroughTargetPages;
+        if (drillthroughTargetPages != null && !Array.isArray(drillthroughTargetPages))
+        {
+            throw new Error('drillthroughTargetPages must be an array of page names.');
+        }
+        var drillthroughAutomationEnabled = drillthroughTargetPages != null;
 		
 		//var isSlicer = reportParameters.isSlicer;
 		//isSlicer = (isSlicer == undefined ? false : isSlicer);
@@ -218,8 +225,25 @@
        
 
         var report;
+        var bookmarkApplication = Promise.resolve();
 
 		
+        window.drillthroughAutomation = {
+            enabled: drillthroughAutomationEnabled,
+            ready: false,
+            targetPages: drillthroughTargetPages || [],
+            advance: function () {
+                this.ready = false;
+                setTimeout("EmbedReport()", thinkTimeSeconds * 1000);
+            },
+            fail: function (message) {
+                errorTracker = message;
+                var divCounter = document.getElementById('LoadReportCounter');
+                divCounter.innerHTML += "<br/>[Drill-through automation error] ";
+                divCounter.appendChild(document.createTextNode(message));
+                console.error("Drill-through automation error", message);
+            }
+        };
 
         //added by SergeiG 5/4/2018 to embed a report
 
@@ -228,6 +252,11 @@
 
 
             if(errorTracker.length != 0) return;
+            if (drillthroughAutomationEnabled)
+            {
+                window.drillthroughAutomation.ready = false;
+            }
+            bookmarkApplication = Promise.resolve();
 
 
 
@@ -361,12 +390,33 @@
 
 
 
-            report.on("rendered",function() { setTimeout("EmbedReport()",thinkTimeSeconds*1000) });
+            report.on("rendered",function() {
+                if (drillthroughAutomationEnabled)
+                {
+                    bookmarkApplication.then(function() {
+                        setTimeout(function() {
+                            window.drillthroughAutomation.ready = true;
+                        }, thinkTimeSeconds * 1000);
+                    }).catch(function(error) {
+                        window.drillthroughAutomation.fail(error.message || String(error));
+                    });
+                }
+                else
+                {
+                    setTimeout("EmbedReport()",thinkTimeSeconds*1000);
+                }
+            });
 
 
 			if (justFlipBookmark)
 			{
-				report.bookmarksManager.apply(bookmarkValue);
+				bookmarkApplication = report.bookmarksManager.apply(bookmarkValue);
+                if (drillthroughAutomationEnabled)
+                {
+                    bookmarkApplication.catch(function(error) {
+                        window.drillthroughAutomation.fail(error.message || String(error));
+                    });
+                }
 			}
 
             //display report URL           

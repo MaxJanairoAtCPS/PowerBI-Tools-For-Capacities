@@ -94,6 +94,8 @@
 			{
 				filtersList[i] = {
 					slicers: [],
+					namedSlicers: [],
+					uiSlicers: [],
 					filters: []
 				};
 				for (var j = 0; j < reportParameters.filters.length; j++)
@@ -111,15 +113,21 @@
 						filterType: 1
 					};
 					
-					var slicer = 
+					var slicerSelector = reportParameters.filters[j].slicerVisualName
+						? {
+							$schema: "http://powerbi.com/product/schema#visualSelector",
+							visualName: reportParameters.filters[j].slicerVisualName
+						}
+						: {
+							$schema: "http://powerbi.com/product/schema#slicerTargetSelector",
+							target: {
+								table: reportParameters.filters[j].filterTable,
+								column: reportParameters.filters[j].filterColumn
+							}
+						};
+					var slicer =
 					  {
-						selector: {
-						  $schema: "http://powerbi.com/product/schema#slicerTargetSelector",
-						  target: {
-							table: reportParameters.filters[j].filterTable,
-							column: reportParameters.filters[j].filterColumn
-						  } 
-						},
+						selector: slicerSelector,
 						state: {
 						  filters: [
 							{
@@ -129,14 +137,39 @@
 								column: reportParameters.filters[j].filterColumn
 							  },
 							  operator: "In",
-							  values: (v != null ? (Array.isArray(v) ? v : [v]) : reportParameters.filters[j].filtersList.filter(function(a) { return a != null; }))
+							  values: (v != null ? (Array.isArray(v) ? v : [v]) : reportParameters.filters[j].filtersList.filter(function(a) { return a != null; })),
+							  filterType: 1
 							}
 						  ]
 						}
 					  };
 					
 					if (reportParameters.filters[j].isSlicer)
-						filtersList[i].slicers.push(slicer);
+					{
+						if (reportParameters.filters[j].slicerVisualName)
+						{
+							filtersList[i].uiSlicers.push({
+								visualName: reportParameters.filters[j].slicerVisualName,
+								title: reportParameters.filters[j].slicerName || "",
+								values: slicer.state.filters[0].values
+							});
+						}
+						else if (reportParameters.filters[j].slicerName)
+						{
+							filtersList[i].namedSlicers.push({
+								title: reportParameters.filters[j].slicerName,
+								state: slicer.state,
+								target: {
+									table: reportParameters.filters[j].filterTable,
+									column: reportParameters.filters[j].filterColumn
+								}
+							});
+						}
+						else
+						{
+							filtersList[i].slicers.push(slicer);
+						}
+					}
 					else
 						filtersList[i].filters.push(filter);
 						
@@ -192,6 +225,18 @@
 
 		var layoutType = reportParameters.layoutType;
 		layoutType = (layoutType == undefined ? "Master" : layoutType);
+
+        var drillthroughTargetPages = reportParameters.drillthroughTargetPages;
+        if (drillthroughTargetPages != null && !Array.isArray(drillthroughTargetPages))
+        {
+            throw new Error('drillthroughTargetPages must be an array of page names.');
+        }
+        var drillthroughAutomationEnabled = drillthroughTargetPages != null;
+		var uiSlicerAutomationEnabled = reportParameters.filters != null
+			&& reportParameters.filters.some(function(filter) {
+				return filter.isSlicer && filter.slicerVisualName;
+			});
+		var browserAutomationEnabled = drillthroughAutomationEnabled || uiSlicerAutomationEnabled;
 		
 		//var isSlicer = reportParameters.isSlicer;
 		//isSlicer = (isSlicer == undefined ? false : isSlicer);
@@ -218,8 +263,122 @@
        
 
         var report;
+        var bookmarkApplication = Promise.resolve();
 
-		
+        function applyNamedSlicerStates(slicers) {
+            if (!slicers || slicers.length === 0)
+            {
+                return Promise.resolve();
+            }
+
+            return report.getActivePage().then(function(page) {
+                return page.getVisuals();
+            }).then(function(visuals) {
+                var applications = [];
+                slicers.forEach(function(slicer) {
+                    var matchingVisuals = visuals.filter(function(visual) {
+                        return visual.type === "slicer"
+                            && visual.title
+                            && visual.title.trim().toLowerCase() === slicer.title.trim().toLowerCase();
+                    });
+                    if (matchingVisuals.length !== 1)
+                    {
+                        throw new Error(
+                            'Expected one slicer visual titled "' + slicer.title
+                            + '" on the active page, found ' + matchingVisuals.length + '.'
+                        );
+                    }
+                    var visual = matchingVisuals[0];
+                    applications.push(visual.getSlicerState().then(function(currentState) {
+                        var currentFilters = currentState && currentState.filters;
+                        var targetFilter = currentFilters && currentFilters.filter(function(filter) {
+                            return filter.target != null;
+                        })[0];
+                        var target = currentState && currentState.targets && currentState.targets[0]
+                            ? currentState.targets[0]
+                            : (targetFilter && targetFilter.target) || slicer.target;
+                        if (!target)
+                        {
+                            throw new Error(
+                                'Could not read the field target from slicer "' + slicer.title + '".'
+                            );
+                        }
+
+                        var selectedFilter = slicer.state.filters[0];
+                        var state = {
+                            filters: [{
+                                $schema: selectedFilter.$schema,
+                                target: target,
+                                operator: selectedFilter.operator,
+                                values: selectedFilter.values,
+                                filterType: selectedFilter.filterType
+                            }]
+                        };
+                        return visual.setSlicerState(state);
+                    }));
+                });
+                return Promise.all(applications);
+            });
+        }
+
+        function reportAutomationFailure(label, error) {
+            var message = error && error.message ? error.message : String(error);
+            errorTracker = message;
+            var divCounter = document.getElementById('LoadReportCounter');
+            divCounter.innerHTML += "<br/>[" + label + "] ";
+            divCounter.appendChild(document.createTextNode(message));
+            console.error(label, error);
+        }
+
+        window.drillthroughAutomation = {
+            enabled: browserAutomationEnabled,
+			drillthroughEnabled: drillthroughAutomationEnabled,
+            ready: false,
+            targetPages: drillthroughTargetPages || [],
+			slicerSelections: [],
+			slicerRenderPromise: null,
+			prepareSlicerRenderWait: function() {
+				var self = this;
+				this.slicerRenderPromise = new Promise(function(resolve) {
+					var onRendered = function() {
+						report.off("rendered", onRendered);
+						self.slicerRenderPromise = null;
+						resolve(true);
+					};
+					report.on("rendered", onRendered);
+				});
+			},
+			waitForSlicerRender: function() {
+				if (!this.slicerRenderPromise)
+				{
+					return Promise.reject(new Error("No slicer render wait is active."));
+				}
+				var renderPromise = this.slicerRenderPromise;
+				return new Promise(function(resolve, reject) {
+					var timeout = setTimeout(function() {
+						reject(new Error("Timed out waiting for the slicer selection to render."));
+					}, 30000);
+					renderPromise.then(function(value) {
+						clearTimeout(timeout);
+						resolve(value);
+					}, function(error) {
+						clearTimeout(timeout);
+						reject(error);
+					});
+				});
+			},
+            advance: function () {
+                this.ready = false;
+                setTimeout("EmbedReport()", thinkTimeSeconds * 1000);
+            },
+            fail: function (message) {
+                errorTracker = message;
+                var divCounter = document.getElementById('LoadReportCounter');
+                divCounter.innerHTML += "<br/>[Report UI automation error] ";
+                divCounter.appendChild(document.createTextNode(message));
+                console.error("Report UI automation error", message);
+            }
+        };
 
         //added by SergeiG 5/4/2018 to embed a report
 
@@ -228,6 +387,11 @@
 
 
             if(errorTracker.length != 0) return;
+            if (browserAutomationEnabled)
+            {
+                window.drillthroughAutomation.ready = false;
+            }
+            bookmarkApplication = Promise.resolve();
 
 
 
@@ -258,6 +422,8 @@
 				{
 					filterValue = {
 						slicers: [],
+						namedSlicers: [],
+						uiSlicers: [],
 						filters: []
 					};
 				}
@@ -270,6 +436,7 @@
 			{
 				filterValue = filterValue < filterMax ? ++filterValue : filterStart;            
 			}
+			window.drillthroughAutomation.slicerSelections = filterValue.uiSlicers || [];
 
 
 
@@ -340,14 +507,21 @@
                 var divCounter = document.getElementById('LoadReportCounter');
 
                 var currentTime = new Date().toTimeString();
+                var detail = event.detail || event;
+                var rawMessage = detail.detailedMessage || detail.message || detail;
+                var message = typeof rawMessage === "string"
+                    ? rawMessage
+                    : JSON.stringify(rawMessage);
+                var errorCode = detail.errorCode || "";
+
+                console.error("Power BI embed error", event);
 
                 divCounter.innerHTML = divCounter.innerHTML
 
                     + "<br/>[Error at " + currentTime + "] "
 
-                    + event.detail.detailedMessage + " "
-
-                    + event.detail.errorCode;
+                    + message
+                    + (errorCode ? " " + errorCode : "");
 
 
 
@@ -355,18 +529,56 @@
 
                 //setting error tracker to stop the execution
 
-                errorTracker = event.detail.message;
+                errorTracker = detail.message || message;
 
             });           
 
 
 
-            report.on("rendered",function() { setTimeout("EmbedReport()",thinkTimeSeconds*1000) });
+            var slicerStateApplicationStarted = false;
+            var slicerStateApplication = Promise.resolve();
+            var nextIterationScheduled = false;
+            function scheduleNextIteration() {
+                if (nextIterationScheduled)
+                {
+                    return;
+                }
+                nextIterationScheduled = true;
+                if (browserAutomationEnabled)
+                {
+                    setTimeout(function() {
+                        window.drillthroughAutomation.ready = true;
+                    }, thinkTimeSeconds * 1000);
+                }
+                else
+                {
+                    setTimeout("EmbedReport()", thinkTimeSeconds * 1000);
+                }
+            }
+
+            report.on("rendered", function() {
+                if (!slicerStateApplicationStarted)
+                {
+                    slicerStateApplicationStarted = true;
+                    slicerStateApplication = bookmarkApplication.then(function() {
+                        return applyNamedSlicerStates(filterValue.namedSlicers);
+                    });
+                }
+                slicerStateApplication.then(scheduleNextIteration).catch(function(error) {
+                    reportAutomationFailure("Slicer application error", error);
+                });
+            });
 
 
 			if (justFlipBookmark)
 			{
-				report.bookmarksManager.apply(bookmarkValue);
+				bookmarkApplication = report.bookmarksManager.apply(bookmarkValue);
+                if (browserAutomationEnabled)
+                {
+                    bookmarkApplication.catch(function(error) {
+                        window.drillthroughAutomation.fail(error.message || String(error));
+                    });
+                }
 			}
 
             //display report URL           
